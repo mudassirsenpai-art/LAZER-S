@@ -25,10 +25,10 @@ LANGS = {
     "en": "English",
 }
 
-INSTRUCTIONS = """You are an expert comic translator. Translate every "text" into {lang}.
+INSTRUCTIONS = """You are an expert comic translator. Translate every text field into {lang}.
 The text was OCR'd and may contain typos; infer the meaning. Keep tone and character voice, short enough for speech bubbles.
-Write each translation into its "translation" field. Do not change, add or remove any id or block.
-Return ONLY the complete valid JSON, without markdown fences or explanations."""
+Write each translation into its translation field. Do not change, add or remove any id or block.
+Return ONLY the complete valid JSON (escape double quotes inside strings), without markdown fences or explanations."""
 
 
 def block_id(text: str) -> str:
@@ -86,17 +86,30 @@ def _document(blocks: dict, lang: str) -> dict:
     }
 
 
+def _salvage(raw: str) -> dict:
+    """Pull id/translation pairs out of broken or cut-off JSON."""
+    found = {}
+    pattern = r'"(t_[0-9a-f]{10})"(?:(?!"t_[0-9a-f]{10}").)*?"translation"\s*:\s*"(.*?)"\s*,?\s*\}'
+    for key, value in re.findall(pattern, raw, re.S):
+        value = re.sub(r'(?<!\\)"', r'\\"', value)     # escape stray quotes
+        try:
+            found[key] = json.loads(f'"{value}"', strict=False)
+        except ValueError:
+            pass
+    return found
+
+
 def load_translations(path: str) -> dict:
     """Accepts the exported structure or a flat {id: translation}; tolerates chat fences."""
     with open(path, encoding="utf-8-sig") as f:
         raw = f.read()
-    match = re.search(r"\{.*\}", raw, re.S)
-    if not match:
-        raise ValueError(f"{path}: koi JSON object nahi mila")
     try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError as e:
-        raise ValueError(f"{path}: JSON kharab hai (line {e.lineno}): {e.msg}") from e
+        data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
+    except ValueError:
+        data = _salvage(raw)          # chat apps often return slightly broken JSON
+        if not data:
+            raise ValueError(f"{path}: JSON padha nahi gaya, AI se file dobara banwao")
+        print(f"[!] JSON me galti thi, {len(data)} translations bacha li")
     if isinstance(data.get("blocks"), list):
         pairs = ((b.get("id"), b.get("translation")) for b in data["blocks"] if isinstance(b, dict))
     else:
