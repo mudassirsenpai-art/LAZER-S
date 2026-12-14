@@ -6,6 +6,7 @@ Env: API_ID, API_HASH, BOT_TOKEN, AUTHORIZED_USERS (comma ids), optional LLM_API
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -61,9 +62,71 @@ def set_setting(uid, key, value):
     SETTINGS.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+LABELS = {"lang": "🌐 Zaban", "format": "📦 Output", "ocr": "🔍 Comic zaban",
+          "sfx": "💥 SFX", "provider": "🤖 AI (Auto)"}
+
+
 def settings_keyboard(uid) -> Markup:
     cfg = settings(uid)
-    return Markup([[Button(f"{key}: {cfg[key]}", callback_data=f"set:{key}")] for key in CHOICES])
+    rows = [[Button(f"{LABELS[k]}: {cfg[k]}", callback_data=f"open:{k}")] for k in CHOICES]
+    return Markup(rows + [[Button("✖️ Band karo", callback_data="menu:close")]])
+
+
+def option_keyboard(uid, key) -> Markup:
+    current = settings(uid)[key]
+    rows = [[Button(("✅ " if v == current else "") + v, callback_data=f"set:{key}:{v}")]
+            for v in CHOICES[key]]
+    return Markup(rows + [[Button("⬅️ Back", callback_data="menu:settings")]])
+
+
+def main_keyboard() -> Markup:
+    return Markup([[Button("⚙️ Settings", callback_data="menu:settings"),
+                    Button("❓ Help", callback_data="menu:help")]])
+
+
+HELP = ("**Manual:** chapter bhejo → ✍️ Manual → texts.json AI se translate karwao → .json wapas bhejo\n"
+        "**Auto:** pehle `/key API_KEY`, phir chapter → 🤖 Auto\n"
+        "`/cancel` rokna · `/done` naya chapter · `/model NAME` · font: .ttf bhejo")
+CANCEL = Markup([[Button("❌ Cancel", callback_data="menu:cancel")]])
+
+
+def status_text(job, log_text) -> str:
+    extract = re.findall(r"استخراج متن: (\d+)/(\d+)", log_text)
+    clean = re.findall(r"پاکسازی متن: (\d+)/(\d+)", log_text)
+    done, total = map(int, extract[-1]) if extract else (0, 0)
+    cleaned = int(clean[-1][0]) if clean else 0
+    pct = min(99, int(99 * (done + cleaned) / (2 * total))) if total else 0
+    stage = "⚙️ Engine start ho raha hai"
+    if "ذخیرهٔ نهایی" in log_text:
+        stage, pct = "💾 File save ho rahi hai", 99
+    elif total and done == total:
+        stage = "🧹 Cleaning / likhai"
+    elif "[TIME] startup" in log_text:
+        stage = "🔍 Bubble + OCR"
+    return card(job, stage, pct, f"{done}/{total or '?'}", f"Cleaned: `{cleaned}/{total or '?'}`")
+
+
+def card(job, stage, pct, pages="?", extra="") -> str:
+    cfg, secs = job["cfg"], int(time.time() - job["t0"])
+    bar = "▓" * (pct // 10) + "░" * (10 - pct // 10)
+    return (f"📊 **Translation Status**\nMode: `{job['mode']}`\nStep: {job['step']}\n"
+            f"Stage: {stage}\nProgress: [{bar}] {pct}%\nPages: `{pages}`\n{extra}\n"
+            f"⏱ `{secs // 60}m {secs % 60:02d}s`\n"
+            f"⚙️ {cfg['lang']} · {settings(job['uid'])['format']} · SFX {cfg['sfx']}")
+
+
+async def show(job, text):
+    try:
+        await job["status"].edit_text(text, reply_markup=CANCEL)
+    except Exception:       # unchanged text or Telegram rate limit: skip this tick
+        pass
+
+
+def short_error(log_text) -> str:
+    lines = [l for l in log_text.splitlines() if l.strip() and "onnxruntime:" not in l]
+    errors = [l for l in lines if l.startswith("Error:")]
+    text = errors[-1] if errors else "\n".join(lines[-6:])
+    return re.sub(r"/\S*/", "", text)[-700:]
 
 
 def drop_job(uid):
@@ -91,10 +154,13 @@ async def run_cli(job, *args):
         cmd += ["--font", cfg["font"]]
     log = job["dir"] / "log.txt"
     with open(log, "wb") as out:
-        job["proc"] = await asyncio.create_subprocess_exec(*cmd, stdout=out, stderr=out, cwd=ROOT)
-        code = await job["proc"].wait()
-    if code:
-        raise RuntimeError(log.read_text(errors="replace")[-700:])
+        job["proc"] = await asyncio.create_subprocess_exec(
+            *cmd, stdout=out, stderr=out, cwd=ROOT, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+        waiter = asyncio.ensure_future(job["proc"].wait())
+        while not (await asyncio.wait([waiter], timeout=5))[0]:
+            await show(job, status_text(job, log.read_text(errors="replace")))
+    if waiter.result():
+        raise RuntimeError(short_error(log.read_text(errors="replace")))
 
 
 def llm_translate(texts_path, out_path, provider, key, model, chunk=60):
@@ -128,60 +194,76 @@ def llm_translate(texts_path, out_path, provider, key, model, chunk=60):
 
 
 async def render(job, message):
-    fmt = settings(message.chat.id)["format"]
+    fmt = settings(job["uid"])["format"]
     output = job["dir"] / f"translated.{fmt}"
+    output.with_suffix(".missing.json").unlink(missing_ok=True)
     await run_cli(job, "import", "-i", source_of(job), "-o", str(output), "-j", *job["json"])
-    await message.reply_document(str(output))
+    counts = re.findall(r"\((\d+)/(\d+) translated\)", (job["dir"] / "log.txt").read_text(errors="replace"))
+    done, total = counts[-1] if counts else ("?", "?")
+    await show(job, card(job, "📤 Upload ho rahi hai", 99))
+    await message.reply_document(str(output), caption=f"✅ Translated: {done}/{total} blocks")
     missing = output.with_suffix(".missing.json")
     if missing.exists():
         await message.reply_document(str(missing), caption="Ye blocks reh gaye. Translate karke wapas bhejo.")
-    else:
-        await message.reply_text("✅ Complete. Naya chapter bhejne se pehle /done")
 
 
 async def process(uid, message, mode):
     """Background task: export (+ API translate + render when mode is auto) or re-render."""
     job = jobs[uid]
-    status = await message.reply_text("⏳ Queue / processing... (/cancel se roko)")
+    job["t0"], job["uid"] = time.time(), uid
+    if mode != "render":
+        job["mode"] = "Manual" if mode == "manual" else "Auto"
+    job["step"] = "⏳ Queue me hai" if engine_lock.locked() else "Shuru"
+    job["status"] = await message.reply_text(card(job, "⏳ Wait", 0), reply_markup=CANCEL)
     try:
         async with engine_lock:
             if jobs.get(uid) is not job:
                 return
             if mode != "render":
                 texts = job["dir"] / "texts.json"
+                job["step"] = "1/2 · Text nikalna" if mode == "manual" else "1/3 · Text nikalna"
                 await run_cli(job, "export", "-i", source_of(job), "-j", str(texts))
+                count = len(json.loads(texts.read_text(encoding="utf-8"))["blocks"])
             if mode == "manual":
                 await message.reply_document(
-                    str(texts), caption="Ise AI se translate karwao aur .json file wapas bhejo.")
-                job["state"] = "waiting"
+                    str(texts), caption=f"📝 {count} blocks. AI se translate karwao aur .json file wapas bhejo.")
+                done_note = f"✅ Step 1 complete: {count} blocks.\n⬆️ Ab translated .json ka intezaar hai."
             else:
                 if mode == "auto":
                     cfg = job["cfg"]
                     answer = job["dir"] / "auto.json"
+                    job["step"] = "2/3 · AI translation"
+                    await show(job, card(job, f"🤖 {count} blocks translate ho rahe hain", 50))
                     await asyncio.to_thread(
                         llm_translate, texts, answer, cfg["provider"], job["key"],
                         cfg["model"] or PROVIDERS[cfg["provider"]][1])
                     job["json"].append(str(answer))
                 if jobs.get(uid) is not job:
                     return
+                job["step"] = "3/3 · Page banana" if mode == "auto" else "2/2 · Page banana"
                 await render(job, message)
-                job["state"] = "waiting"
-        await status.delete()
+                done_note = f"✅ Complete ({int(time.time() - job['t0'])}s). Naya chapter: /done"
+            job["state"] = "waiting"
+        await job["status"].edit_text(done_note)
     except Exception as e:
         if jobs.get(uid) is job:        # silent if the user cancelled
-            job["state"] = "waiting" if job["json"] else "collect"
-            await status.edit_text(f"❌ Error:\n{str(e)[-800:]}")
+            if mode == "render":
+                job["json"].pop()       # a bad reply must not break the next try
+                job["state"] = "waiting"
+            else:
+                job["state"] = "collect"
+            retry = None if mode == "render" else Markup([[
+                Button("✍️ Manual", callback_data="go:manual"), Button("🤖 Auto", callback_data="go:auto")]])
+            await job["status"].edit_text(f"❌ Error:\n{str(e)[-700:]}", reply_markup=retry)
 
 
 async def on_command(client, message):
     uid = message.from_user.id
     cmd, *args = message.command
     if cmd == "start":
-        await message.reply_text(
-            "Chapter bhejo (ZIP / PDF / photos), phir Manual ya Auto chuno.\n"
-            "/settings, /model NAME, /key API_KEY, /cancel, /done\nFont badalne ke liye .ttf/.otf bhejo.")
+        await message.reply_text("📚 **Manga Translator**\nZIP / PDF / photos bhejo.", reply_markup=main_keyboard())
     elif cmd == "settings":
-        await message.reply_text("Badalne ke liye tap karo:", reply_markup=settings_keyboard(uid))
+        await message.reply_text("⚙️ **Settings**", reply_markup=settings_keyboard(uid))
     elif cmd in ("cancel", "done"):
         drop_job(uid)
         await message.reply_text("Saaf kar diya.")
@@ -208,7 +290,7 @@ async def on_file(client, message):
         return await message.reply_text("✅ Font set.")
 
     job = jobs.get(uid)
-    if ext == ".json":
+    if ext in (".json", ".txt"):
         if not job or job["state"] != "waiting":
             return await message.reply_text("Abhi JSON ka intezaar nahi hai. Pehle chapter bhejo.")
         job["state"] = "busy"
@@ -244,16 +326,24 @@ async def on_file(client, message):
 
 async def on_button(client, query):
     uid = query.from_user.id
-    action, value = query.data.split(":", 1)
+    action, value, *rest = query.data.split(":")
     if action == "set":
-        options = CHOICES[value]
-        current = settings(uid)[value]
-        set_setting(uid, value, options[(options.index(current) + 1) % len(options)]
-                    if current in options else options[0])
+        set_setting(uid, value, rest[0])
         if value == "provider":
             set_setting(uid, "model", "")
             keys.pop(uid, None)      # never send one provider's key to another
-        await query.message.edit_reply_markup(settings_keyboard(uid))
+    if action in ("set", "menu", "open"):
+        if value == "cancel":
+            drop_job(uid)
+            await query.message.edit_text("❌ Cancel kar diya.")
+        elif value == "close":
+            await query.message.edit_text("✅ Settings save. Ab chapter bhejo.")
+        elif value == "help":
+            await query.message.edit_text(HELP, reply_markup=main_keyboard())
+        elif action == "open":
+            await query.message.edit_text(f"{LABELS[value]} chuno:", reply_markup=option_keyboard(uid, value))
+        else:
+            await query.message.edit_text("⚙️ **Settings**", reply_markup=settings_keyboard(uid))
         return await query.answer()
 
     job = jobs.get(uid)
