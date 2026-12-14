@@ -1,0 +1,9 @@
+{
+  "7128257853": {
+    "lang": "roman-urdu",
+    "format": "zip",
+    "provider": "openai",
+    "model": "",
+    "sfx": "translate"
+  }
+}
