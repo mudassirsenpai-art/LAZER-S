@@ -14,6 +14,13 @@ jobs:
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch engine if the repo has only the bot files
+        run: |
+          [ -f manga.py ] && [ -f requirements.txt ] && exit 0
+          git init -q /tmp/engine && cd /tmp/engine
+          git fetch -q --depth 1 https://github.com/amirwolf5122/Manga-AutoTranslate 567bc3ce927bf33f401c5f5e65dd52d97b315786
+          git checkout -q FETCH_HEAD
+          tar -c --exclude=./.git --exclude=./.github . | tar -x --skip-old-files -C "$GITHUB_WORKSPACE"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
