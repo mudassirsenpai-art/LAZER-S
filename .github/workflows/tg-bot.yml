@@ -1,0 +1,38 @@
+name: Manga Telegram Bot
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+concurrency:
+  group: manga-tg-bot
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgl1
+          pip install -r requirements.txt pyrogram tgcrypto
+      - name: Run bot
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          AUTHORIZED_USERS: ${{ secrets.AUTHORIZED_USERS }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: timeout 340m python tg_bot.py || [ $? -eq 124 ]
+      - name: Save settings and fonts
+        if: always()
+        run: |
+          [ -d bot_data ] || exit 0
+          git config user.name manga-bot
+          git config user.email bot@users.noreply.github.com
+          git add -f bot_data
+          git diff --cached --quiet || { git commit -m "bot data"; git pull --rebase; git push; }
